@@ -10,7 +10,7 @@ softdepend: [MiraStaff, MiraReports]
 commands:
   punish:
     description: Punishment administration
-    usage: /punish <history|case|note|reload>
+    usage: /punish <player> <ban|kick|mute|warn> ...
     permission: mirapunishments.staff
   history:
     description: View a player's punishment history
@@ -111,4 +111,9 @@ permissions:
     default: false
 
   valkyriapunishments.limit.mute.1d:
+    default: false
+
+  valkyriapunishments.limit.unlimited:
+    default: false
+  valkyriapunishments.hierarchy.bypass:
     default: false

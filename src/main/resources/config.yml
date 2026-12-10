@@ -7,3 +7,7 @@ expiry:
 
 messages:
   prefix: '&5&lValkyria &8>> &r'
+
+# Additional chat commands blocked while muted (without slash).
+mute:
+  blocked-commands: []

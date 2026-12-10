@@ -72,6 +72,37 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
         }
     }
 
+    @EventHandler(priority=org.bukkit.event.EventPriority.HIGHEST)
+    public void onPreLogin(org.bukkit.event.player.AsyncPlayerPreLoginEvent event) {
+        service.active(event.getUniqueId(),PunishmentType.BAN).ifPresent(ban ->
+            event.disallow(org.bukkit.event.player.AsyncPlayerPreLoginEvent.Result.KICK_BANNED,
+                Component.text("You are banned: "+ban.reason()+service.untilSuffix(ban))));
+    }
+
+    private static final Set<String> LEGACY_ISSUE=Set.of("ban","tempban","kick","mute","tempmute","warn","valkyriaban","miraban","valkyriakick","mirakick");
+    private static final Set<String> MUTE_COMMANDS=Set.of("msg","tell","w","whisper","m","t","pm","r","reply","me","say","broadcast","mail","amsg","ac","fchat","fc");
+    private String bareCommand(String raw) {
+        String label=raw.stripLeading().split("\\s+",2)[0].toLowerCase(Locale.ROOT);
+        if(label.startsWith("/"))label=label.substring(1);
+        return label.substring(label.lastIndexOf(':')+1);
+    }
+    @EventHandler(priority=org.bukkit.event.EventPriority.HIGHEST,ignoreCancelled=false)
+    public void onPlayerCommand(org.bukkit.event.player.PlayerCommandPreprocessEvent event) {
+        String label=bareCommand(event.getMessage());
+        if(LEGACY_ISSUE.contains(label)){
+            event.setCancelled(true);msg(event.getPlayer(),"&cUse /punish <player> <ban|kick|mute|warn> ... instead.");return;
+        }
+        if(service.isMuted(event.getPlayer().getUniqueId()) && (MUTE_COMMANDS.contains(label)||getConfig().getStringList("mute.blocked-commands").contains(label))) {
+            event.setCancelled(true);msg(event.getPlayer(),"&cYou are muted.");
+        }
+    }
+    @EventHandler(priority=org.bukkit.event.EventPriority.HIGHEST,ignoreCancelled=false)
+    public void onConsoleCommand(org.bukkit.event.server.ServerCommandEvent event) {
+        if(LEGACY_ISSUE.contains(bareCommand(event.getCommand()))){
+            event.setCancelled(true);msg(event.getSender(),"&cUse /punish <player> <ban|kick|mute|warn> ... instead.");
+        }
+    }
+
     @EventHandler
     public void onJoin(PlayerJoinEvent event) {
         Punishment active = service.active(event.getPlayer().getUniqueId(), PunishmentType.BAN).orElse(null);
@@ -80,7 +111,7 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
         }
     }
 
-    @EventHandler
+    @EventHandler(priority=org.bukkit.event.EventPriority.HIGHEST,ignoreCancelled=false)
     public void onChat(AsyncChatEvent event) {
         Punishment active = service.active(event.getPlayer().getUniqueId(), PunishmentType.MUTE).orElse(null);
         if (active == null) return;
@@ -93,12 +124,9 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
                              @NotNull String label, @NotNull String[] args) {
         return switch (command.getName().toLowerCase(Locale.ROOT)) {
             case "history" -> history(sender, args);
-            case "warn" -> issue(sender, args, PunishmentType.WARN);
-            case "mute" -> issue(sender, args, PunishmentType.MUTE);
-            case "valkyriaban" -> issue(sender, args, PunishmentType.BAN);
+            case "warn", "mute", "valkyriaban", "valkyriakick" -> { punishHelp(sender); yield true; }
             case "unmute" -> revoke(sender, args, PunishmentType.MUTE);
             case "valkyriaunban" -> revoke(sender, args, PunishmentType.BAN);
-            case "valkyriakick" -> kick(sender, args);
             case "punish" -> punish(sender, args);
             default -> false;
         };
@@ -109,10 +137,13 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
                                       @NotNull String alias, @NotNull String[] args) {
         String name = command.getName().toLowerCase(Locale.ROOT);
         if (name.equals("punish")) {
-            if (args.length == 1) return complete(args[0], List.of("history", "case", "active", "note", "reload"));
+            if(args.length==1){List<String> options=new ArrayList<>(List.of("history","case","active","note","reload"));Bukkit.getOnlinePlayers().forEach(player->options.add(player.getName()));return complete(args[0],options);}
             if (args.length == 2 && Set.of("history", "active", "note").contains(args[0].toLowerCase(Locale.ROOT))) {
                 return complete(args[1], Bukkit.getOnlinePlayers().stream().map(Player::getName).toList());
             }
+            if(args.length==2)return complete(args[1],List.of("ban","kick","mute","warn"));
+            if(args.length==3&&Set.of("ban","mute").contains(args[1].toLowerCase(Locale.ROOT)))return complete(args[2],List.of("30s","5m","1h","1d","perm"));
+            if(args.length>=3&&args[args.length-1].startsWith("-"))return complete(args[args.length-1],List.of("-s","-l"));
             return List.of();
         }
         if (args.length == 1 && Set.of("history", "warn", "mute", "unmute", "valkyriaban", "valkyriaunban", "valkyriakick").contains(name)) {
@@ -143,8 +174,12 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
                 yield true;
             }
             default -> {
-                punishHelp(sender);
-                yield true;
+                if(args.length<3){punishHelp(sender);yield true;}
+                PunishmentType type;
+                try{type=PunishmentType.valueOf(args[1].toUpperCase(Locale.ROOT));}catch(IllegalArgumentException ex){punishHelp(sender);yield true;}
+                if(type==PunishmentType.NOTE){punishHelp(sender);yield true;}
+                String[] forwarded=new String[args.length-1];forwarded[0]=args[0];System.arraycopy(args,2,forwarded,1,args.length-2);
+                yield type==PunishmentType.KICK?kick(sender,forwarded):issue(sender,forwarded,type);
             }
         };
     }
@@ -217,6 +252,55 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
         return true;
     }
 
+    private boolean authorised(CommandSender sender,OfflinePlayer target,PunishmentType type) {
+        if(!sender.hasPermission("mirapunishments."+type.name().toLowerCase(Locale.ROOT))){msg(sender,"&cNo permission.");return false;}
+        if(!(sender instanceof Player actor))return true;
+        if(actor.getUniqueId().equals(target.getUniqueId())){msg(sender,"&cYou cannot punish yourself.");return false;}
+        if(actor.hasPermission("valkyriapunishments.hierarchy.bypass"))return true;
+        int source=staffLevel(actor),dest=0;
+        Player online=target.getPlayer();
+        if(online!=null)dest=staffLevel(online);
+        else {
+            try {
+                var lp=org.bukkit.Bukkit.getPluginManager().getPlugin("LuckPerms");
+                if(lp==null)throw new IllegalStateException("LuckPerms unavailable");
+                Class<?> provider=Class.forName("net.luckperms.api.LuckPermsProvider",true,lp.getClass().getClassLoader());
+                Object api=provider.getMethod("get").invoke(null);
+                Class<?> apiType=Class.forName("net.luckperms.api.LuckPerms",true,lp.getClass().getClassLoader());
+                Object manager=apiType.getMethod("getUserManager").invoke(api);
+                Class<?> managerType=Class.forName("net.luckperms.api.model.user.UserManager",true,lp.getClass().getClassLoader());
+                Object user=((java.util.concurrent.CompletableFuture<?>)managerType.getMethod("loadUser",UUID.class).invoke(manager,target.getUniqueId())).join();
+                Class<?> userType=Class.forName("net.luckperms.api.model.user.User",true,lp.getClass().getClassLoader());
+                String group=String.valueOf(userType.getMethod("getPrimaryGroup").invoke(user));
+                dest=rankLevel(group);
+                if(target.isOp())dest=Math.max(dest,6);
+            }catch(Exception ex){msg(sender,"&cUnable to verify offline target's staff hierarchy.");return false;}
+        }
+        if(dest>0&&dest>=source){msg(sender,"&cYou cannot punish staff of equal or higher rank.");return false;}
+        return true;
+    }
+    private int rankLevel(String group){
+        String normalized=group.toLowerCase(Locale.ROOT).replaceAll("[^a-z]","");
+        return switch(normalized){case "helper"->1;case "moderator","mod"->2;case "seniormoderator","seniormod"->3;case "administrator","admin"->4;case "developer","dev"->5;case "owner"->6;default->0;};
+    }
+    private int staffLevel(Player p){
+        int level=p.isOp()?6:0;
+        String[] ranks={"helper","moderator","seniormoderator","administrator","developer","owner"};
+        for(int i=0;i<ranks.length;i++)if(p.hasPermission("group."+ranks[i])||p.hasPermission("valkyriapunishments.hierarchy."+ranks[i]))level=Math.max(level,i+1);
+        return level;
+    }
+    private record Announcement(String reason,boolean loud){}
+    private Announcement announcement(String[] args,int start){
+        int end=args.length;boolean loud=false;
+        if(end>start && (args[end-1].equalsIgnoreCase("-s")||args[end-1].equalsIgnoreCase("-l"))){loud=args[end-1].equalsIgnoreCase("-l");end--;}
+        return new Announcement(String.join(" ",Arrays.copyOfRange(args,start,end)).trim(),loud);
+    }
+    private void announce(Punishment p,boolean loud,String duration){
+        String verb=switch(p.type()){case BAN->"banned";case MUTE->"muted";case KICK->"kicked";case WARN->"warned";default->"noted";};
+        String line=p.playerName()+" Has been "+verb+" for "+duration+" with reason: "+p.reason()+" By "+(loud?p.staff():"Staff")+".";
+        Bukkit.broadcast(Component.text(line));
+    }
+
     private boolean issue(CommandSender sender, String[] args, PunishmentType type) {
         int minimum = (type == PunishmentType.BAN || type == PunishmentType.MUTE) ? 3 : 2;
         if (args.length < minimum) {
@@ -231,8 +315,10 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
             return true;
         }
 
+        if(!authorised(sender,target,type))return true;
         int reasonStart = 1;
         long expiresAt = 0L;
+        String displayDuration="N/A";
         if (type == PunishmentType.BAN || type == PunishmentType.MUTE) {
             long duration = service.parseDuration(args[1]);
             if (duration == Long.MIN_VALUE) {
@@ -241,7 +327,7 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
             }
             String permission = "valkyriapunishments." + type.name().toLowerCase(Locale.ROOT) + (duration == 0 ? ".permanent" : ".temp");
             if (!sender.hasPermission(permission)) { msg(sender, "&cNo permission for this punishment duration."); return true; }
-            if (duration > 0 && sender instanceof Player) {
+            if (duration > 0 && sender instanceof Player && !sender.hasPermission("valkyriapunishments.limit.unlimited")) {
                 long max = 0L;
                 if (type == PunishmentType.BAN) {
                     if (sender.hasPermission("valkyriapunishments.limit.ban.1d")) max = 86400000L;
@@ -254,9 +340,11 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
             }
             expiresAt = duration <= 0 ? 0L : safeExpiry(duration);
             reasonStart = 2;
+            displayDuration=duration==0?"Permanent":args[1].toLowerCase(Locale.ROOT);
         }
 
-        String reason = String.join(" ", Arrays.copyOfRange(args, reasonStart, args.length)).trim();
+        Announcement announcement=announcement(args,reasonStart);
+        String reason=announcement.reason();
         if (reason.isBlank()) {
             msg(sender, "&cReason cannot be blank.");
             return true;
@@ -276,6 +364,7 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
             }
         }
 
+        announce(punishment,announcement.loud(),displayDuration);
         msg(sender, "&a" + type + " recorded for &f" + displayName(target)
                 + "&a as case &f" + punishment.id() + "&a.");
         return true;
@@ -291,7 +380,10 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
             msg(sender, "&cThat player must be online to kick them.");
             return true;
         }
-        String reason = String.join(" ", Arrays.copyOfRange(args, 1, args.length)).trim();
+        if(!authorised(sender,target,PunishmentType.KICK))return true;
+        int start=args.length>2&&(args[1].equalsIgnoreCase("0s")||args[1].equalsIgnoreCase("instant"))?2:1;
+        Announcement announcement=announcement(args,start);
+        String reason=announcement.reason();
         if (reason.isBlank()) {
             msg(sender, "&cReason cannot be blank.");
             return true;
@@ -300,6 +392,7 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
                 sender.getName(), reason, 0L);
         issued(sender, punishment);
         target.kick(Component.text("You were kicked: " + reason));
+        announce(punishment,announcement.loud(),"Instant");
         msg(sender, "&aKicked &f" + target.getName() + "&a. Case &f" + punishment.id() + "&a.");
         return true;
     }
@@ -378,6 +471,7 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
 
     private String statusColour(Punishment punishment) {
         if (punishment.revoked()) return "&cREVOKED";
+        if(punishment.type()!=PunishmentType.BAN&&punishment.type()!=PunishmentType.MUTE)return "&7RECORDED";
         if (service.isActive(punishment)) return "&aACTIVE";
         return "&7EXPIRED";
     }
@@ -400,7 +494,9 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
     }
 
     private void punishHelp(CommandSender sender) {
-        msg(sender, "&6ValkyriaPunishments &7/punish <history|case|active|note|reload> ...");
+        msg(sender, "&6ValkyriaPunishments &7/punish <player> <ban|mute> <duration|perm> <reason> [-s|-l]");
+        msg(sender,"&7/punish <player> <kick|warn> <reason> [-s|-l]");
+        msg(sender,"&7/punish <history|case|active|note|reload> ...");
     }
 
     private void audit(CommandSender sender, String action, String target, Map<String, String> metadata) {
@@ -495,7 +591,7 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
             Punishment punishment = new Punishment(id, uuid, name == null ? "unknown" : name,
                     type, staff, reason, System.currentTimeMillis(), expiresAt, false, "", 0L);
             records.computeIfAbsent(uuid, ignored -> new ArrayList<>()).add(0, punishment);
-            save();
+            try {save();} catch(RuntimeException ex){records.get(uuid).remove(punishment);throw ex;}
             return punishment;
         }
 
@@ -562,14 +658,14 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
         }
 
         boolean isActive(Punishment punishment) {
-            return !punishment.revoked() && (punishment.expiresAt() <= 0 || punishment.expiresAt() > System.currentTimeMillis());
+            return (punishment.type()==PunishmentType.BAN||punishment.type()==PunishmentType.MUTE) && !punishment.revoked() && (punishment.expiresAt() <= 0 || punishment.expiresAt() > System.currentTimeMillis());
         }
 
         String untilSuffix(Punishment punishment) {
             if (punishment.expiresAt() <= 0) return " (permanent)";
             long ms = Math.max(0, punishment.expiresAt() - System.currentTimeMillis());
-            long minutes = Math.max(1L, Duration.ofMillis(ms).toMinutes());
-            return " (" + minutes + "m remaining)";
+            long seconds=Math.max(1L,(ms+999)/1000);
+            return " ("+seconds+"s remaining)";
         }
 
         long parseDuration(String input) {
@@ -608,8 +704,11 @@ public class MiraPunishmentsPlugin extends JavaPlugin implements Listener, TabEx
                     data.set(base + "expiry-recorded", expiryRecorded.contains(punishment.id()));
                 }
             }
-            try { data.save(file); }
-            catch (IOException ex) { plugin.getLogger().severe("Could not save punishments.yml: " + ex.getMessage()); }
+            try {
+                java.nio.file.Path temp=java.nio.file.Files.createTempFile(file.toPath().getParent(),"punishments-",".tmp");
+                try {data.save(temp.toFile());java.nio.file.Files.move(temp,file.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);}
+                finally {java.nio.file.Files.deleteIfExists(temp);}
+            } catch(IOException ex){throw new IllegalStateException("Could not save punishments.yml",ex);}
         }
     }
 }
